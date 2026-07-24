@@ -184,6 +184,20 @@
   }
   .setup-banner.show { display: block; }
   .setup-banner strong { color: var(--stamp); }
+
+  .error-banner {
+    border: 1px solid var(--stamp);
+    background: #FBF1F1;
+    color: var(--stamp);
+    padding: 14px 16px;
+    margin-bottom: 20px;
+    font-family: "Courier New", monospace;
+    font-size: 12px;
+    line-height: 1.6;
+    display: none;
+  }
+  .error-banner.show { display: block; }
+  .error-banner strong { display: block; margin-bottom: 4px; text-transform: uppercase; letter-spacing: 0.06em; font-size: 10.5px; }
 </style>
 </head>
 <body>
@@ -198,6 +212,11 @@
     <strong>Belum terhubung ke Google Sheets.</strong><br/>
     Buka file ini di editor teks, cari baris <code>const APPS_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbzChI6OwhpcNnAes5lm3fWaRMl4qzQG6lSyQ-aYvYgngmfWuCgRC3xFw0GyI-YeNdNe6Q/exec";</code>
     di bagian bawah, isi dengan URL Web App dari Apps Script Anda (diakhiri <code>/exec</code>), lalu simpan ulang.
+  </div>
+
+  <div class="error-banner" id="error-banner">
+    <strong>Gagal memuat data</strong>
+    <span id="error-banner-text"></span>
   </div>
 
   <div class="card">
@@ -315,15 +334,14 @@ async function apiGet() {
   return res.json();
 }
 
-async function apiPost(payload) {
-  // Content-Type text/plain sengaja dipakai supaya browser tidak mengirim
-  // preflight OPTIONS request (Apps Script Web App tidak menangani OPTIONS).
-  const res = await fetch(APPS_SCRIPT_URL, {
-    method: "POST",
-    headers: { "Content-Type": "text/plain;charset=utf-8" },
-    body: JSON.stringify(payload),
-  });
-  if (!res.ok) throw new Error("POST gagal: " + res.status);
+// Semua aksi tulis (create/addType/updateConfig/delete) juga dikirim lewat
+// GET dengan parameter di query string, bukan POST — supaya tidak kena bug
+// "Failed to fetch" akibat redirect internal Apps Script yang tidak selalu
+// membawa header CORS yang benar untuk method POST.
+async function apiCall(payload) {
+  const qs = new URLSearchParams(payload).toString();
+  const res = await fetch(APPS_SCRIPT_URL + "?" + qs, { method: "GET" });
+  if (!res.ok) throw new Error("Request gagal: " + res.status);
   const data = await res.json();
   if (data && data.error) throw new Error(data.error);
   return data;
@@ -333,6 +351,16 @@ function renderTypeSelect() {
   const sel = el("f-jenis");
   const current = sel.value;
   sel.innerHTML = "";
+
+  if (types.length === 0) {
+    const optEmpty = document.createElement("option");
+    optEmpty.value = "";
+    optEmpty.textContent = "(Tidak ada jenis surat — cek koneksi Apps Script)";
+    optEmpty.disabled = true;
+    optEmpty.selected = true;
+    sel.appendChild(optEmpty);
+  }
+
   types.forEach(t => {
     const opt = document.createElement("option");
     opt.value = t.code;
@@ -387,6 +415,14 @@ function updateFormatSub() {
   el("format-sub").textContent = "format: " + template;
 }
 
+function showErrorBanner(message) {
+  el("error-banner-text").textContent = message;
+  el("error-banner").classList.add("show");
+}
+function hideErrorBanner() {
+  el("error-banner").classList.remove("show");
+}
+
 async function loadAll() {
   setStatus("Memuat data dari Google Sheets...", "");
   try {
@@ -400,9 +436,19 @@ async function loadAll() {
     updateFormatSub();
     renderTypeSelect();
     renderTable();
+    if (types.length === 0) {
+      showErrorBanner("Terhubung ke Apps Script, tapi sheet \"Types\" kosong. Buka Google Sheet Anda, cek tab Types ada isinya (BAST, SK, dst). Kalau baru pertama kali deploy, coba \"Muat ulang data\" sekali lagi — sheet dibuat otomatis saat request pertama.");
+    } else {
+      hideErrorBanner();
+    }
     setStatus("Data termuat.", "ok");
   } catch (e) {
-    setStatus("Gagal memuat data: " + e.message, "err");
+    let hint = e.message;
+    if (/Failed to fetch|NetworkError|CORS/i.test(e.message)) {
+      hint += " — kemungkinan besar: (1) APPS_SCRIPT_URL salah/belum di-deploy ulang, atau (2) di Apps Script, akses masih bukan \"Anyone\". Cek Deploy > Manage deployments, pastikan versi terbaru sudah ter-deploy dan access = Anyone.";
+    }
+    showErrorBanner("Gagal memuat data dari Google Sheets: " + hint);
+    setStatus("Gagal memuat data.", "err");
   }
 }
 
@@ -427,7 +473,7 @@ async function handleGenerate() {
   const typeObj = types.find(t => t.code === jenisCode) || { code: jenisCode, label: jenisCode };
 
   try {
-    const entry = await apiPost({
+    const entry = await apiCall({
       action: "create",
       tanggal, jenis: typeObj.code, jenisLabel: typeObj.label,
       tujuan, perihal, tahun, bulanRomawi,
@@ -456,7 +502,7 @@ function showStamp(entry) {
 
 async function handleDelete(id) {
   try {
-    await apiPost({ action: "delete", id });
+    await apiCall({ action: "delete", id });
     entries = entries.filter(e => String(e.id) !== String(id));
     renderTable();
     setStatus("Entri dihapus.", "ok");
@@ -470,7 +516,7 @@ async function handleAddType() {
   const code = el("f-newtype-code").value.trim().toUpperCase();
   if (!code || !label) { setStatus("Isi kode dan nama jenis surat.", "err"); return; }
   try {
-    const result = await apiPost({ action: "addType", code, label });
+    const result = await apiCall({ action: "addType", code, label });
     types.push(result);
     renderTypeSelect();
     el("f-jenis").value = code;
@@ -508,13 +554,13 @@ async function init() {
   el("f-kode").addEventListener("change", async e => {
     kodeInstansi = e.target.value.toUpperCase();
     e.target.value = kodeInstansi;
-    try { await apiPost({ action: "updateConfig", kodeInstansi }); setStatus("Kode instansi diperbarui.", "ok"); }
+    try { await apiCall({ action: "updateConfig", kodeInstansi }); setStatus("Kode instansi diperbarui.", "ok"); }
     catch (err) { setStatus("Gagal menyimpan: " + err.message, "err"); }
   });
   el("f-template").addEventListener("change", async e => {
     template = e.target.value;
     updateFormatSub();
-    try { await apiPost({ action: "updateConfig", template }); setStatus("Template nomor diperbarui.", "ok"); }
+    try { await apiCall({ action: "updateConfig", template }); setStatus("Template nomor diperbarui.", "ok"); }
     catch (err) { setStatus("Gagal menyimpan: " + err.message, "err"); }
   });
 
