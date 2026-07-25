@@ -329,21 +329,60 @@ function setStatus(text, kind) {
   s.className = "status" + (kind ? " " + kind : "");
 }
 
-async function apiGet() {
-  const res = await fetch(APPS_SCRIPT_URL, { method: "GET" });
-  if (!res.ok) throw new Error("GET gagal: " + res.status);
-  return res.json();
+// Komunikasi ke Apps Script pakai IFRAME TERSEMBUNYI + postMessage, BUKAN
+// fetch(). Alasan: fetch() cross-origin ke Apps Script sering diblokir CORS
+// oleh browser walau URL-nya kalau dibuka langsung selalu berhasil (karena
+// navigasi browser tidak kena aturan CORS, tapi fetch() dari JS kena).
+// postMessage tidak kena aturan CORS sama sekali, jadi ini jalan keluar
+// yang pasti berhasil.
+function callViaIframe_(url) {
+  return new Promise((resolve, reject) => {
+    const iframe = document.createElement("iframe");
+    iframe.style.display = "none";
+    let done = false;
+
+    const cleanup = () => {
+      window.removeEventListener("message", handler);
+      if (iframe.parentNode) iframe.parentNode.removeChild(iframe);
+    };
+
+    const handler = (event) => {
+      if (done) return;
+      if (typeof event.data !== "string") return;
+      let parsed;
+      try {
+        parsed = JSON.parse(event.data);
+      } catch (e) {
+        return; // bukan pesan yang kita tunggu, abaikan
+      }
+      done = true;
+      cleanup();
+      resolve(parsed);
+    };
+
+    window.addEventListener("message", handler);
+    iframe.src = url;
+    document.body.appendChild(iframe);
+
+    setTimeout(() => {
+      if (!done) {
+        done = true;
+        cleanup();
+        reject(new Error("Timeout menunggu respons dari Apps Script (15 detik). Cek APPS_SCRIPT_URL dan status deployment."));
+      }
+    }, 15000);
+  });
 }
 
-// Semua aksi tulis (create/addType/updateConfig/delete) juga dikirim lewat
-// GET dengan parameter di query string, bukan POST — supaya tidak kena bug
-// "Failed to fetch" akibat redirect internal Apps Script yang tidak selalu
-// membawa header CORS yang benar untuk method POST.
+async function apiGet() {
+  const data = await callViaIframe_(APPS_SCRIPT_URL);
+  if (data && data.error) throw new Error(data.error);
+  return data;
+}
+
 async function apiCall(payload) {
   const qs = new URLSearchParams(payload).toString();
-  const res = await fetch(APPS_SCRIPT_URL + "?" + qs, { method: "GET" });
-  if (!res.ok) throw new Error("Request gagal: " + res.status);
-  const data = await res.json();
+  const data = await callViaIframe_(APPS_SCRIPT_URL + "?" + qs);
   if (data && data.error) throw new Error(data.error);
   return data;
 }
